@@ -1,6 +1,6 @@
 """Verify Telegram media album delivery and repair missing captions."""
 
-from telethon.errors import FloodWaitError, MessageNotModifiedError
+from telethon.errors import MessageNotModifiedError
 
 from .textutil import trim_entity_trailing_whitespace, u16len
 
@@ -24,76 +24,12 @@ async def _verify_album_delivery(client, channel, messages, captions,
         )
 
     grouped_ids = [getattr(message, "grouped_id", None) for message in messages]
-
-    def one_confirmed_group(values):
-        return (
-            bool(values)
-            and all(group_id is not None for group_id in values)
-            and len(set(values)) == 1
+    if any(group_id is None for group_id in grouped_ids) or len(set(grouped_ids)) != 1:
+        raise RuntimeError(
+            f"Telegram did not confirm one grouped album for source id={source_id}; "
+            f"returned grouped_id values={grouped_ids!r}. The source album has not "
+            "been marked complete."
         )
-
-    # Telethon can return short/stale message objects after an upload. In
-    # particular, a successful sendMultiMedia response may omit grouped_id on
-    # those objects even though the persisted channel messages have it. The
-    # IDs have already been checkpointed by _send_album, so fetch the server
-    # records before declaring the album ungrouped. Key by message ID rather
-    # than trusting GetMessages' list ordering.
-    if not one_confirmed_group(grouped_ids):
-        message_ids = [
-            getattr(message, "id", None) for message in messages
-        ]
-        get_messages = getattr(client, "get_messages", None)
-        persisted_grouped_ids = None
-        refresh_error = None
-        if callable(get_messages) and all(
-            isinstance(message_id, int) for message_id in message_ids
-        ):
-            try:
-                refreshed = await get_messages(channel, ids=message_ids)
-                refreshed_list = await _album_message_list(refreshed)
-                refreshed_by_id = {
-                    int(message.id): message
-                    for message in refreshed_list
-                    if message is not None and getattr(message, "id", None) is not None
-                }
-                if (
-                    len(refreshed_by_id) == len(message_ids)
-                    and all(message_id in refreshed_by_id for message_id in message_ids)
-                ):
-                    refreshed_messages = [
-                        refreshed_by_id[message_id] for message_id in message_ids
-                    ]
-                    persisted_grouped_ids = [
-                        getattr(message, "grouped_id", None)
-                        for message in refreshed_messages
-                    ]
-                    if one_confirmed_group(persisted_grouped_ids):
-                        messages = refreshed_messages
-                        grouped_ids = persisted_grouped_ids
-                else:
-                    persisted_grouped_ids = [
-                        getattr(message, "grouped_id", None)
-                        for message in refreshed_list
-                    ]
-            except FloodWaitError:
-                raise
-            except Exception as exc:
-                refresh_error = f"{type(exc).__name__}: {exc}"
-
-        if not one_confirmed_group(grouped_ids):
-            detail = (
-                f"persisted grouped_id values={persisted_grouped_ids!r}"
-                if persisted_grouped_ids is not None
-                else "persisted grouped_id values could not be read"
-            )
-            if refresh_error:
-                detail += f" (GetMessages failed: {refresh_error})"
-            raise RuntimeError(
-                f"Telegram did not confirm one grouped album for source id={source_id}; "
-                f"returned grouped_id values={grouped_ids!r}; "
-                f"{detail}; message IDs={message_ids!r}. The source album has not "
-                "been marked complete."
-            )
 
     for index, (message, expected, raw_entities) in enumerate(
         zip(messages, captions, caption_entities), start=1
