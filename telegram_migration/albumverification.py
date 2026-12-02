@@ -14,9 +14,9 @@ async def _album_message_list(value):
     return [value]
 
 
-async def _verify_album_delivery(client, channel, messages, captions,
-                                 caption_entities, source_id):
-    """Verify Telegram created one album and retained every supplied caption."""
+async def _verify_media_delivery(client, channel, messages, captions,
+                                caption_entities, source_id, *, require_grouped_id):
+    """Verify saved media messages and captions, optionally requiring one album."""
     if len(messages) != len(captions):
         raise RuntimeError(
             f"Telegram returned {len(messages)} messages for source album "
@@ -24,7 +24,10 @@ async def _verify_album_delivery(client, channel, messages, captions,
         )
 
     grouped_ids = [getattr(message, "grouped_id", None) for message in messages]
-    if any(group_id is None for group_id in grouped_ids) or len(set(grouped_ids)) != 1:
+    if require_grouped_id and (
+        any(group_id is None for group_id in grouped_ids)
+        or len(set(grouped_ids)) != 1
+    ):
         raise RuntimeError(
             f"Telegram did not confirm one grouped album for source id={source_id}; "
             f"returned grouped_id values={grouped_ids!r}. The source album has not "
@@ -153,7 +156,25 @@ async def _verify_album_delivery(client, channel, messages, captions,
                 f"expected={expected_preview[:240]}, actual={actual_preview[:240]}"
             )
 
-    return grouped_ids[0]
+    return grouped_ids[0] if require_grouped_id else None
+
+
+async def _verify_album_delivery(client, channel, messages, captions,
+                                 caption_entities, source_id):
+    """Verify one native Telegram album and all of its supplied captions."""
+    return await _verify_media_delivery(
+        client, channel, messages, captions, caption_entities, source_id,
+        require_grouped_id=True,
+    )
+
+
+async def _verify_individual_media_delivery(client, channel, messages, captions,
+                                            caption_entities, source_id):
+    """Verify separate destination posts without requiring an album grouped_id."""
+    await _verify_media_delivery(
+        client, channel, messages, captions, caption_entities, source_id,
+        require_grouped_id=False,
+    )
 
 
 async def _verify_saved_album(client, channel, saved_ids, captions,
@@ -174,4 +195,38 @@ async def _verify_saved_album(client, channel, saved_ids, captions,
         )
     return await _verify_album_delivery(
         client, channel, messages, captions, caption_entities, source_id
+    )
+
+
+
+async def _verify_saved_individual_media(client, channel, saved_ids, captions,
+                                         caption_entities, source_id):
+    """Fetch and verify independently sent media posts recorded in send state."""
+    get_messages = getattr(client, "get_messages", None)
+    if not callable(get_messages):
+        raise RuntimeError(
+            f"Cannot verify previously sent individual media for source id={source_id}; "
+            "the Telegram client cannot fetch saved message IDs"
+        )
+
+    saved_ids = [int(value) for value in saved_ids]
+    saved_messages = await get_messages(channel, ids=saved_ids)
+    messages = await _album_message_list(saved_messages)
+    messages_by_id = {
+        int(message.id): message
+        for message in messages
+        if message is not None and getattr(message, "id", None) is not None
+    }
+    missing_ids = [message_id for message_id in saved_ids if message_id not in messages_by_id]
+    if len(messages_by_id) != len(saved_ids) or missing_ids:
+        raise RuntimeError(
+            f"Could not retrieve every saved individual media post for source id={source_id}; "
+            f"expected {len(saved_ids)} distinct messages, retrieved "
+            f"{len(messages_by_id)}, missing IDs={missing_ids!r}. "
+            "Refusing to mark the group complete or resend it automatically."
+        )
+
+    ordered_messages = [messages_by_id[message_id] for message_id in saved_ids]
+    await _verify_individual_media_delivery(
+        client, channel, ordered_messages, captions, caption_entities, source_id
     )

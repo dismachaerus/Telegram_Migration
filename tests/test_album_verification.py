@@ -2,7 +2,7 @@
 import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from telethon.errors import MessageNotModifiedError
 
@@ -157,6 +157,92 @@ class AlbumVerificationTests(unittest.TestCase):
 
         client.edit_message.assert_not_awaited()
 
+
+    def test_mapped_individual_media_groups_are_audited_for_arbitrary_sizes(self):
+        async def scenario():
+            for item_count in (2, 3, 7, 10):
+                with self.subTest(item_count=item_count):
+                    source_ids = [str(7000 + index) for index in range(item_count)]
+                    destination_ids = [9000 + index for index in range(item_count)]
+                    captions = [
+                        (f"caption for item {index + 1}", [])
+                        for index in range(item_count)
+                    ]
+                    messages = [
+                        SimpleNamespace(
+                            id=destination_id,
+                            grouped_id=None,
+                            message=caption[0],
+                        )
+                        for destination_id, caption in zip(destination_ids, captions)
+                    ]
+                    client = SimpleNamespace(
+                        get_messages=AsyncMock(return_value=messages),
+                    )
+                    data = {
+                        "_album_source_ids": source_ids,
+                        "_individual_media_captions": captions,
+                    }
+                    id_map = dict(zip(source_ids, destination_ids))
+                    partial = {
+                        source_ids[0]: {
+                            "multi_media_ids": destination_ids[:],
+                            "album_id": destination_ids[0],
+                        }
+                    }
+
+                    with (
+                        patch("telegram_migration.progress.save_state") as save_state,
+                        patch(
+                            "telegram_migration.caption_sending."
+                            "send_inferred_album_item_caption_continuations",
+                            new_callable=AsyncMock,
+                        ) as send_continuations,
+                    ):
+                        await album.verify_mapped_album(
+                            client, "channel", data, id_map, partial, source_ids[0],
+                        )
+
+                    client.get_messages.assert_awaited_once_with(
+                        "channel", ids=destination_ids,
+                    )
+                    save_state.assert_called_once()
+                    saved_state = save_state.call_args.args[1]
+                    self.assertTrue(saved_state["individual_media_verified"])
+                    self.assertEqual(saved_state["multi_media_ids"], destination_ids)
+                    send_continuations.assert_awaited_once_with(
+                        client, "channel", captions, saved_state, source_ids[0],
+                        destination_ids,
+                    )
+
+        asyncio.run(scenario())
+
+    def test_individual_media_state_count_mismatch_stops_without_fetching(self):
+        async def scenario():
+            source_ids = ["7100", "7101", "7102", "7103", "7104"]
+            destination_ids = [9100, 9101, 9102, 9103, 9104]
+            client = SimpleNamespace(get_messages=AsyncMock())
+            data = {
+                "_album_source_ids": source_ids,
+                "_individual_media_captions": [(f"caption {i}", []) for i in range(5)],
+            }
+            id_map = dict(zip(source_ids, destination_ids))
+            partial = {
+                source_ids[0]: {
+                    "multi_media_ids": destination_ids[:-1],
+                }
+            }
+
+            with self.assertRaisesRegex(
+                RuntimeError, "contains 4 destination IDs for 5 source messages"
+            ):
+                await album.verify_mapped_album(
+                    client, "channel", data, id_map, partial, source_ids[0],
+                )
+
+            client.get_messages.assert_not_awaited()
+
+        asyncio.run(scenario())
 
 if __name__ == "__main__":
     unittest.main()

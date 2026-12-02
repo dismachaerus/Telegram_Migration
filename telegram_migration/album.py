@@ -6,7 +6,12 @@ from telethon.tl import types as tl
 
 from . import exportmedia
 from .albumcaption import caption_for_group, caption_for_group_body
-from .albumverification import _album_message_list, _verify_album_delivery, _verify_saved_album
+from .albumverification import (
+    _album_message_list,
+    _verify_album_delivery,
+    _verify_saved_album,
+    _verify_saved_individual_media,
+)
 from .constants import STICKER_KINDS
 from .htmlutil import css_classes
 
@@ -374,7 +379,7 @@ def map_destination_ids(source_ids, destination_ids, id_map, persist_id):
 
 
 async def verify_mapped_album(client, channel, data, id_map, partial, source_id):
-    """Audit a mapped album before skipping it; never resend media automatically."""
+    """Audit an already-mapped inferred group without ever resending its media."""
     from . import progress, sending
     from .caption_sending import (
         inferred_album_item_caption_parts,
@@ -383,8 +388,68 @@ async def verify_mapped_album(client, channel, data, id_map, partial, source_id)
 
     source_ids = data["_album_source_ids"]
     state = dict(partial.get(str(source_id), {}) or {})
-    saved_ids = state.get("album_message_ids")
     mapped_ids = [int(id_map[member_id]) for member_id in source_ids]
+
+    # Incompatible inferred groups are deliberately sent as independent posts.
+    # _send_individual_media checkpoints every returned Telegram message ID in
+    # multi_media_ids. Prefer that explicit send-mode record over assuming that
+    # every inferred source group must be one native Telegram album.
+    saved_individual_ids = state.get("multi_media_ids")
+    if saved_individual_ids is not None:
+        saved_individual_ids = [int(value) for value in saved_individual_ids]
+        if state.get("album_message_ids") is not None:
+            raise RuntimeError(
+                f"Conflicting individual-media and native-album state for "
+                f"source id={source_id}; refusing to guess which destination "
+                "messages represent this inferred group"
+            )
+        if len(saved_individual_ids) != len(source_ids):
+            raise RuntimeError(
+                f"Saved individual-media state for source id={source_id} contains "
+                f"{len(saved_individual_ids)} destination IDs for "
+                f"{len(source_ids)} source messages; refusing to mark the group "
+                "complete or resend it automatically"
+            )
+        if saved_individual_ids != mapped_ids:
+            raise RuntimeError(
+                f"Saved individual-media IDs disagree with the migration ID map "
+                f"for source id={source_id}; refusing to guess which destination "
+                "messages belong to this group"
+            )
+
+        item_captions = data.get("_individual_media_captions")
+        if item_captions is None:
+            raise RuntimeError(
+                f"Source group id={source_id} was recorded as individually sent, "
+                "but the export did not provide per-message caption metadata; "
+                "refusing to verify it using a fabricated shared album caption"
+            )
+        expected_captions, expected_entities, _continuations = (
+            inferred_album_item_caption_parts(item_captions)
+        )
+        if len(expected_captions) != len(saved_individual_ids):
+            raise RuntimeError(
+                f"Individual caption count for source id={source_id} does not "
+                f"match its {len(saved_individual_ids)} saved destination posts"
+            )
+
+        await _verify_saved_individual_media(
+            client, channel, saved_individual_ids,
+            expected_captions, expected_entities, source_id,
+        )
+        state["individual_media_verified"] = True
+        progress.save_state(source_id, state)
+        print(
+            f"    audited existing individual media posts for source id={source_id}: "
+            f"{len(saved_individual_ids)} separate messages"
+        )
+        await send_inferred_album_item_caption_continuations(
+            client, channel, item_captions, state, source_id,
+            saved_individual_ids,
+        )
+        return
+
+    saved_ids = state.get("album_message_ids")
     if saved_ids is not None and [int(value) for value in saved_ids] != mapped_ids:
         raise RuntimeError(
             f"Partial album IDs disagree with the migration ID map for source id={source_id}; "
@@ -423,4 +488,3 @@ async def verify_mapped_album(client, channel, data, id_map, partial, source_id)
             client, channel, data.get("_album_caption_text", ""),
             data.get("_album_caption_entities", []), state, source_id, mapped_ids[-1],
         )
-
