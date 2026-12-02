@@ -1,6 +1,6 @@
 """Verify Telegram media album delivery and repair missing captions."""
 
-from telethon.errors import MessageNotModifiedError
+from telethon.errors import FloodWaitError, MessageNotModifiedError
 
 from .textutil import trim_entity_trailing_whitespace, u16len
 
@@ -75,6 +75,8 @@ async def _verify_album_delivery(client, channel, messages, captions,
                         getattr(message, "grouped_id", None)
                         for message in refreshed_list
                     ]
+            except FloodWaitError:
+                raise
             except Exception as exc:
                 refresh_error = f"{type(exc).__name__}: {exc}"
 
