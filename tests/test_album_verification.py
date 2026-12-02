@@ -158,5 +158,46 @@ class AlbumVerificationTests(unittest.TestCase):
         client.edit_message.assert_not_awaited()
 
 
+    def test_missing_grouped_id_on_upload_response_is_refreshed_from_telegram(self):
+        returned = [
+            SimpleNamespace(id=901, grouped_id=None, message="first caption"),
+            SimpleNamespace(id=902, grouped_id=None, message="second caption"),
+        ]
+        persisted = [
+            SimpleNamespace(id=901, grouped_id=99001, message="first caption"),
+            SimpleNamespace(id=902, grouped_id=99001, message="second caption"),
+        ]
+        client = SimpleNamespace(get_messages=AsyncMock(return_value=persisted))
+
+        grouped_id = asyncio.run(album._verify_album_delivery(
+            client, -100123, returned,
+            ["first caption", "second caption"], [[], []], "315",
+        ))
+
+        self.assertEqual(grouped_id, 99001)
+        client.get_messages.assert_awaited_once_with(-100123, ids=[901, 902])
+
+    def test_missing_grouped_id_is_rejected_when_persisted_messages_are_ungrouped(self):
+        returned = [
+            SimpleNamespace(id=911, grouped_id=None, message="first caption"),
+            SimpleNamespace(id=912, grouped_id=None, message="second caption"),
+        ]
+        persisted = [
+            SimpleNamespace(id=911, grouped_id=None, message="first caption"),
+            SimpleNamespace(id=912, grouped_id=None, message="second caption"),
+        ]
+        client = SimpleNamespace(get_messages=AsyncMock(return_value=persisted))
+
+        with self.assertRaisesRegex(
+            RuntimeError, "persisted grouped_id values=\\[None, None\\]"
+        ):
+            asyncio.run(album._verify_album_delivery(
+                client, -100123, returned,
+                ["first caption", "second caption"], [[], []], "316",
+            ))
+
+        client.get_messages.assert_awaited_once_with(-100123, ids=[911, 912])
+
+
 if __name__ == "__main__":
     unittest.main()
